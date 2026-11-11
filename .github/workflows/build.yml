@@ -1,0 +1,109 @@
+name: Build and verify
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      MSVC42_ARCHIVE_URL:
+        required: true
+      MSVC41_ARCHIVE_URL:
+        required: true
+      ORIGINAL_EXE_URL:
+        required: true
+      SPANISH_ORIGINAL_EXE_URL:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: en
+            original_secret: ORIGINAL_EXE_URL
+          - version: es
+            original_secret: SPANISH_ORIGINAL_EXE_URL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Run regression tests
+        run: python -B -m unittest discover -s scripts
+
+      - name: Install Wine and native build support
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            wine wine64 wine32:i386 gcc-multilib clang binutils-mingw-w64-i686 xvfb xauth
+
+      - name: Download Visual C++ 4.2 SDK and tools
+        env:
+          ARCHIVE_URL: ${{ secrets.MSVC42_ARCHIVE_URL }}
+        run: |
+          if [[ -z "$ARCHIVE_URL" ]]; then
+            echo "::error::Set MSVC42_ARCHIVE_URL to a private HTTPS tar.gz URL for the Visual C++ 4.2 MSDEV directory."
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 30 --max-time 300 \
+            --proto '=https' --proto-redir '=https' \
+            --output "$RUNNER_TEMP/msvc42.tar.gz" "$ARCHIVE_URL"
+          mkdir "$RUNNER_TEMP/msvc42"
+          tar --extract --gzip --no-same-owner \
+            --file "$RUNNER_TEMP/msvc42.tar.gz" --directory "$RUNNER_TEMP/msvc42"
+
+      - name: Download Visual C++ 4.1 English compiler and linker
+        if: matrix.version == 'en'
+        env:
+          ARCHIVE_URL: ${{ secrets.MSVC41_ARCHIVE_URL }}
+        run: |
+          if [[ -z "$ARCHIVE_URL" ]]; then
+            echo "::error::Set MSVC41_ARCHIVE_URL to a private HTTPS tar.gz URL for the Visual C++ 4.1 MSDEV directory."
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 30 --max-time 300 \
+            --proto '=https' --proto-redir '=https' \
+            --output "$RUNNER_TEMP/msvc41.tar.gz" "$ARCHIVE_URL"
+          mkdir "$RUNNER_TEMP/msvc41"
+          tar --extract --gzip --no-same-owner \
+            --file "$RUNNER_TEMP/msvc41.tar.gz" --directory "$RUNNER_TEMP/msvc41"
+
+      - name: Build and verify executable SHA-256
+        env:
+          ORIGINAL_EXE_URL: ${{ secrets[matrix.original_secret] }}
+          ORIGINAL_SECRET: ${{ matrix.original_secret }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          if [[ -z "$ORIGINAL_EXE_URL" ]]; then
+            echo "::error::Set $ORIGINAL_SECRET to a private HTTPS URL for the $VERSION original YODESK.EXE."
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 30 --max-time 300 \
+            --proto '=https' --proto-redir '=https' \
+            --output "$RUNNER_TEMP/YODESK.EXE" "$ORIGINAL_EXE_URL"
+          unset ORIGINAL_EXE_URL
+          args=(--toolchain "$RUNNER_TEMP/msvc42")
+          if [[ "$VERSION" == en ]]; then
+            args+=(--compiler-toolchain "$RUNNER_TEMP/msvc41")
+          fi
+          xvfb-run --auto-servernum python scripts/build.py "${args[@]}" \
+            --original "$RUNNER_TEMP/YODESK.EXE" --version "$VERSION"
